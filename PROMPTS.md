@@ -1,0 +1,28 @@
+# Prompts used to build instantgrep
+
+Every prompt sent to Claude Code during the session that produced this prototype.
+
+1. "How would you build this feature? https://cursor.com/blog/fast-regex-search"
+2. "Start building"
+3. "keep improving"
+4. "anything else to improve?"
+5. "find a deliberately large file and show improvement there too"
+6. "how did Cursor achieved 13-14ms while we have 37ms?"
+7. "provide speed up report excluding wall. Explain patterns better to provide context of file sizes, file count"
+8. "in the last table of daemon mode add ripgrep comparison times"
+9. "instead of RG say Ripgrep"
+10. "so as daemon - how will it keep indexing?"
+11. "how would remote system look like?"
+12. "write down INSTANTGREP.md with findings so far"
+13. "for now - run it locally - update personal AGENTS.md and CLAUDE.md to use it as first tool for local searches. Add some method to track usage - perhaps make it log persistently query, when, how long it took, number of results etc"
+14. "keep these logs within current directory"
+15. "is daemon running?"
+16. "can you run it, so it keeps indexing and staying aware of my files?"
+17. "pick all repos in ~/repos and ~/dev"
+18. "can we have one central daemon watching all repos?"
+19. "can you eager-load?"
+20. "Develop a mechanism to keep index up-to-date with my organisation's GitHub repo changes"
+21. "rename tool to instantgrep, provide README.md saying clearly that this is a PROTOTYPE. Give a backstory - Great engineering minds at Cursor have put together an excellent write-up about optimisations of code search and achieving huge improvements over ripgrep. Provide usage guidance as CLI, as Daemon. Do not include pre-existing MD file in the repo. I fed their write up to Claude Code and had a working cli in 30 minutes written in Rust. 15 minutes later I had it running as Daemon and staying up-to-date with all locally checked out repos. I've added telemetry logging and pointed my CLAUDE.md to use instantgrep instead of ripgrep first. I will now observe how fast it is and whether I'd like to evolve it further. Next logical steps: 30 minutes to pull from GitHub organisation and keep local index reasonably up-to-date. Next 1-2 hours to deploy instantgrep to Cloud Run and point GitHub webhooks to keep index up-to-date in near-realtime. Next: 6 months - forget I've built this"
+22. "create public repo dmitri-lerko/instantgrep, ensure that README links to Cursor's blog post."
+23. "show all prompts used so far in this session"
+24. "include previous output in PROMPTS.md commit and push"
