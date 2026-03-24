@@ -1,7 +1,8 @@
-/// On-disk search index with zero-copy mmap reads.
+/// On-disk search index with varint-compressed posting lists.
 ///
 /// Key performance features:
-///   - Posting lists are returned as zero-copy &[u32] slices into the mmap
+///   - Delta + varint encoded postings (50-70% smaller than raw u32)
+///   - Tokens in >50% of files are skipped (useless for filtering)
 ///   - madvise(MADV_WILLNEED) pre-faults pages on open
 ///   - Binary search on sorted lookup table
 
@@ -18,8 +19,8 @@ use std::time::Instant;
 use crate::sparse_ngram;
 use crate::trigram;
 
-const TRIGRAM_ENTRY_SIZE: usize = 16; // u32 key + u64 offset + u32 count
-const SPARSE_ENTRY_SIZE: usize = 20; // u64 key + u64 offset + u32 count
+const TRIGRAM_ENTRY_SIZE: usize = 16; // u32 key + u64 offset + u32 byte_length
+const SPARSE_ENTRY_SIZE: usize = 20; // u64 key + u64 offset + u32 byte_length
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub enum IndexMode {
@@ -46,6 +47,64 @@ pub struct IndexStats {
     pub mode: IndexMode,
     pub git_commit: Option<String>,
 }
+
+// --- Varint encoding/decoding ---
+
+/// Encode a u32 as a variable-length integer (1-5 bytes).
+/// High bit = "more bytes follow".
+fn encode_varint(mut val: u32, buf: &mut Vec<u8>) {
+    loop {
+        if val < 0x80 {
+            buf.push(val as u8);
+            return;
+        }
+        buf.push((val as u8 & 0x7F) | 0x80);
+        val >>= 7;
+    }
+}
+
+/// Decode a varint from a byte slice, returning (value, bytes_consumed).
+#[inline]
+fn decode_varint(data: &[u8]) -> (u32, usize) {
+    let mut val: u32 = 0;
+    let mut shift = 0;
+    for (i, &byte) in data.iter().enumerate() {
+        val |= ((byte & 0x7F) as u32) << shift;
+        if byte & 0x80 == 0 {
+            return (val, i + 1);
+        }
+        shift += 7;
+    }
+    (val, data.len())
+}
+
+/// Delta + varint encode a sorted posting list.
+fn encode_posting_list(ids: &[u32]) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(ids.len()); // usually smaller than raw
+    let mut prev = 0u32;
+    for &id in ids {
+        let delta = id - prev;
+        encode_varint(delta, &mut buf);
+        prev = id;
+    }
+    buf
+}
+
+/// Decode a delta + varint encoded posting list.
+fn decode_posting_list(data: &[u8]) -> Vec<u32> {
+    let mut result = Vec::new();
+    let mut pos = 0;
+    let mut prev = 0u32;
+    while pos < data.len() {
+        let (delta, consumed) = decode_varint(&data[pos..]);
+        prev += delta;
+        result.push(prev);
+        pos += consumed;
+    }
+    result
+}
+
+// --- Git helpers ---
 
 fn git_head(root: &Path) -> Option<String> {
     Command::new("git")
@@ -106,6 +165,12 @@ fn prefault_mmap(mmap: &memmap2::Mmap) {
         }
     }
 }
+
+// --- Index building ---
+
+/// Maximum fraction of files a token can appear in before being pruned.
+/// Tokens in >50% of files are useless for narrowing candidates.
+const MAX_TOKEN_FREQ: f64 = 0.5;
 
 pub fn build(root: &Path, index_dir: &Path, mode: IndexMode) -> Result<IndexStats> {
     let start = Instant::now();
@@ -171,6 +236,10 @@ fn build_trigram_index(
         list.dedup();
     }
 
+    // Prune tokens appearing in >50% of files
+    let max_files = (indexed_count as f64 * MAX_TOKEN_FREQ) as usize;
+    inverted.retain(|_, list| list.len() <= max_files);
+
     let token_count = inverted.len();
     let mut sorted_keys: Vec<u32> = inverted.keys().copied().collect();
     sorted_keys.sort_unstable();
@@ -180,19 +249,19 @@ fn build_trigram_index(
     let mut offset: u64 = 0;
     for &key in &sorted_keys {
         let list = &inverted[&key];
-        lookup_entries.push((key, offset, list.len() as u32));
-        for &file_id in list {
-            postings_writer.write_all(&file_id.to_le_bytes())?;
-        }
-        offset += (list.len() as u64) * 4;
+        let encoded = encode_posting_list(list);
+        let byte_len = encoded.len() as u32;
+        lookup_entries.push((key, offset, byte_len));
+        postings_writer.write_all(&encoded)?;
+        offset += byte_len as u64;
     }
     drop(postings_writer);
 
     let mut lookup_writer = BufWriter::new(File::create(index_dir.join("index.lookup"))?);
-    for &(key, off, count) in &lookup_entries {
+    for &(key, off, byte_len) in &lookup_entries {
         lookup_writer.write_all(&key.to_le_bytes())?;
         lookup_writer.write_all(&off.to_le_bytes())?;
-        lookup_writer.write_all(&count.to_le_bytes())?;
+        lookup_writer.write_all(&byte_len.to_le_bytes())?;
     }
     drop(lookup_writer);
 
@@ -233,6 +302,10 @@ fn build_sparse_index(
         list.dedup();
     }
 
+    // Prune tokens appearing in >50% of files
+    let max_files = (indexed_count as f64 * MAX_TOKEN_FREQ) as usize;
+    inverted.retain(|_, list| list.len() <= max_files);
+
     let token_count = inverted.len();
     let mut sorted_keys: Vec<u64> = inverted.keys().copied().collect();
     sorted_keys.sort_unstable();
@@ -242,19 +315,19 @@ fn build_sparse_index(
     let mut offset: u64 = 0;
     for &key in &sorted_keys {
         let list = &inverted[&key];
-        lookup_entries.push((key, offset, list.len() as u32));
-        for &file_id in list {
-            postings_writer.write_all(&file_id.to_le_bytes())?;
-        }
-        offset += (list.len() as u64) * 4;
+        let encoded = encode_posting_list(list);
+        let byte_len = encoded.len() as u32;
+        lookup_entries.push((key, offset, byte_len));
+        postings_writer.write_all(&encoded)?;
+        offset += byte_len as u64;
     }
     drop(postings_writer);
 
     let mut lookup_writer = BufWriter::new(File::create(index_dir.join("index.lookup"))?);
-    for &(key, off, count) in &lookup_entries {
+    for &(key, off, byte_len) in &lookup_entries {
         lookup_writer.write_all(&key.to_le_bytes())?;
         lookup_writer.write_all(&off.to_le_bytes())?;
-        lookup_writer.write_all(&count.to_le_bytes())?;
+        lookup_writer.write_all(&byte_len.to_le_bytes())?;
     }
     drop(lookup_writer);
 
@@ -283,7 +356,9 @@ fn write_files_and_meta(
     Ok(())
 }
 
-/// Memory-mapped read-only index. Posting lists are zero-copy slices.
+// --- Index reading ---
+
+/// Memory-mapped read-only index. Posting lists are decoded from varint on access.
 pub struct Index {
     lookup: memmap2::Mmap,
     postings: memmap2::Mmap,
@@ -311,7 +386,6 @@ impl Index {
         let lookup = unsafe { memmap2::MmapOptions::new().map(&lookup_file)? };
         let postings = unsafe { memmap2::MmapOptions::new().map(&postings_file)? };
 
-        // Pre-fault pages — tell the kernel to start reading now
         prefault_mmap(&lookup);
         prefault_mmap(&postings);
 
@@ -328,9 +402,8 @@ impl Index {
         Ok(Index { lookup, postings, files, entry_count, meta })
     }
 
-    /// Zero-copy posting list access for trigram mode.
-    /// Returns a &[u32] slice directly into the mmap.
-    pub fn get_trigram_posting(&self, trigram: u32) -> Option<&[u32]> {
+    /// Get posting list for trigram mode (decodes varint).
+    pub fn get_trigram_posting(&self, trigram: u32) -> Option<Vec<u32>> {
         debug_assert_eq!(self.meta.mode, IndexMode::Trigram);
         let mut lo = 0usize;
         let mut hi = self.entry_count;
@@ -339,7 +412,7 @@ impl Index {
             let base = mid * TRIGRAM_ENTRY_SIZE;
             let key = u32::from_le_bytes(self.lookup[base..base + 4].try_into().unwrap());
             if key == trigram {
-                return Some(self.read_posting_slice(base + 4));
+                return Some(self.read_posting_varint(base + 4));
             } else if key < trigram {
                 lo = mid + 1;
             } else {
@@ -349,8 +422,8 @@ impl Index {
         None
     }
 
-    /// Zero-copy posting list access for sparse mode.
-    pub fn get_sparse_posting(&self, hash: u64) -> Option<&[u32]> {
+    /// Get posting list for sparse mode (decodes varint).
+    pub fn get_sparse_posting(&self, hash: u64) -> Option<Vec<u32>> {
         debug_assert_eq!(self.meta.mode, IndexMode::Sparse);
         let mut lo = 0usize;
         let mut hi = self.entry_count;
@@ -359,7 +432,7 @@ impl Index {
             let base = mid * SPARSE_ENTRY_SIZE;
             let key = u64::from_le_bytes(self.lookup[base..base + 8].try_into().unwrap());
             if key == hash {
-                return Some(self.read_posting_slice(base + 8));
+                return Some(self.read_posting_varint(base + 8));
             } else if key < hash {
                 lo = mid + 1;
             } else {
@@ -369,19 +442,15 @@ impl Index {
         None
     }
 
-    /// Read a posting list as a zero-copy &[u32] from the postings mmap.
+    /// Decode a varint-encoded posting list from the postings mmap.
     #[inline]
-    fn read_posting_slice(&self, base: usize) -> &[u32] {
+    fn read_posting_varint(&self, base: usize) -> Vec<u32> {
         let off = u64::from_le_bytes(self.lookup[base..base + 8].try_into().unwrap()) as usize;
-        let count = u32::from_le_bytes(self.lookup[base + 8..base + 12].try_into().unwrap()) as usize;
-        // SAFETY: postings file is a packed array of little-endian u32s, and we're
-        // on a little-endian platform (x86/ARM). The mmap is read-only and outlives &self.
-        unsafe {
-            std::slice::from_raw_parts(
-                self.postings.as_ptr().add(off) as *const u32,
-                count,
-            )
+        let byte_len = u32::from_le_bytes(self.lookup[base + 8..base + 12].try_into().unwrap()) as usize;
+        if off + byte_len > self.postings.len() {
+            return vec![];
         }
+        decode_posting_list(&self.postings[off..off + byte_len])
     }
 
     pub fn file_path(&self, id: u32) -> &str {
@@ -405,5 +474,49 @@ impl Index {
             Some(commit) => git_changed_since(root, commit).unwrap_or_default(),
             None => vec![],
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_varint_roundtrip() {
+        for val in [0, 1, 127, 128, 255, 16383, 16384, 100000, u32::MAX] {
+            let mut buf = Vec::new();
+            encode_varint(val, &mut buf);
+            let (decoded, consumed) = decode_varint(&buf);
+            assert_eq!(decoded, val);
+            assert_eq!(consumed, buf.len());
+        }
+    }
+
+    #[test]
+    fn test_posting_list_roundtrip() {
+        let ids = vec![0, 1, 5, 100, 500, 10000, 50000];
+        let encoded = encode_posting_list(&ids);
+        let decoded = decode_posting_list(&encoded);
+        assert_eq!(decoded, ids);
+        // Varint should be much smaller than 4 bytes per ID
+        assert!(encoded.len() < ids.len() * 4);
+    }
+
+    #[test]
+    fn test_posting_list_empty() {
+        let encoded = encode_posting_list(&[]);
+        assert!(encoded.is_empty());
+        let decoded = decode_posting_list(&encoded);
+        assert!(decoded.is_empty());
+    }
+
+    #[test]
+    fn test_posting_list_dense() {
+        // Sequential IDs — deltas are all 1, encode as 1 byte each
+        let ids: Vec<u32> = (0..1000).collect();
+        let encoded = encode_posting_list(&ids);
+        assert_eq!(encoded.len(), 1000); // each delta=1 is 1 byte
+        let decoded = decode_posting_list(&encoded);
+        assert_eq!(decoded, ids);
     }
 }
