@@ -165,7 +165,7 @@ pub fn find_base_candidates_trigram(index: &Index, tokens: &[u32]) -> Vec<u32> {
         return (0..index.file_count() as u32).collect();
     }
 
-    let mut posting_lists: Vec<&[u32]> = tokens
+    let mut posting_lists: Vec<Vec<u32>> = tokens
         .iter()
         .filter_map(|&t| index.get_trigram_posting(t))
         .collect();
@@ -175,8 +175,8 @@ pub fn find_base_candidates_trigram(index: &Index, tokens: &[u32]) -> Vec<u32> {
     }
 
     posting_lists.sort_by_key(|l| l.len());
-    let mut result = posting_lists[0].to_vec();
-    for &list in &posting_lists[1..] {
+    let mut result = posting_lists.swap_remove(0);
+    for list in &posting_lists {
         result = galloping_intersect(&result, list);
         if result.is_empty() {
             break;
@@ -202,7 +202,7 @@ pub fn find_base_candidates_sparse(index: &Index, hashes: &[u64]) -> Vec<u32> {
         return (0..index.file_count() as u32).collect();
     }
 
-    let mut posting_lists: Vec<&[u32]> = hashes
+    let mut posting_lists: Vec<Vec<u32>> = hashes
         .iter()
         .filter_map(|&h| index.get_sparse_posting(h))
         .collect();
@@ -212,8 +212,8 @@ pub fn find_base_candidates_sparse(index: &Index, hashes: &[u64]) -> Vec<u32> {
     }
 
     posting_lists.sort_by_key(|l| l.len());
-    let mut result = posting_lists[0].to_vec();
-    for &list in &posting_lists[1..] {
+    let mut result = posting_lists.swap_remove(0);
+    for list in &posting_lists {
         result = galloping_intersect(&result, list);
         if result.is_empty() {
             break;
